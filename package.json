@@ -1,0 +1,19 @@
+{
+  "name": "symnote-assets",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build": "node scripts/build-frontend.mjs",
+    "test:markdown": "node --test scripts/markdown-renderer.test.mjs",
+    "verify:window": "node scripts/verify-window.mjs"
+  },
+  "dependencies": {
+    "@traptitech/markdown-it-katex": "3.6.0",
+    "katex": "0.16.47",
+    "lucide-static": "1.24.0",
+    "markdown-it": "14.3.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.1"
+  }
+}

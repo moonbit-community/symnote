@@ -1,0 +1,10 @@
+import {
+  "CAIMEOX/symnote",
+  "CAIMEOX/symnote/domain",
+  "CAIMEOX/symnote/storage",
+  "justjavac/proton/command" @proton_command,
+  "justjavac/proton/extension" @proton_extension,
+  "moonbitlang/core/json",
+}
+
+supported_targets = "native"

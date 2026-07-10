@@ -1,0 +1,15 @@
+import {
+  "CAIMEOX/symnote/domain",
+  "moonbit-community/rabbita",
+  "moonbit-community/rabbita/dom",
+  "moonbit-community/rabbita/html",
+  "moonbit-community/rabbita/js",
+  "moonbitlang/core/json",
+  "moonbitlang/core/strconv",
+}
+
+supported_targets = "js"
+
+options(
+  "is-main": true,
+)
