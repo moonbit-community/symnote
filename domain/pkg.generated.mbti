@@ -1,0 +1,123 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "CAIMEOX/symnote/domain"
+
+import {
+  "moonbitlang/core/json",
+}
+
+// Values
+pub fn cell_kind(NotebookCell) -> NotebookCellKind
+
+pub fn default_settings() -> AppSettings
+
+pub fn delete_notebook_cell(Notebook, String, Int64) -> Notebook
+
+pub fn inferred_title(String) -> String
+
+pub fn new_markdown_cell(String, Int, String, Int64) -> NotebookCell
+
+pub fn new_math_cell(String, Int, String, SimplifyResponse, Int, Int64) -> NotebookCell
+
+pub fn new_notebook(String, Int64, title? : String) -> Notebook
+
+pub fn notebook_summary(Notebook) -> NotebookSummary
+
+pub fn replace_notebook_cell(Notebook, NotebookCell, Int64) -> Notebook
+
+pub fn response_is_failure(SimplifyResponse) -> Bool
+
+// Errors
+
+// Types and methods
+pub(all) struct AppSettings {
+  schema_version : Int
+  theme : String
+  density : String
+  math_scale : Int
+  default_operation : String
+  parser : ParserSettings
+  show_structural : Bool
+  autosave : Bool
+} derive(Eq, ToJson, @json.FromJson)
+
+pub(all) struct BackupSnapshot {
+  schema_version : Int
+  exported_at : Int64
+  settings : AppSettings
+  notebooks : Array[Notebook]
+} derive(Eq, ToJson, @json.FromJson)
+
+pub(all) struct BootstrapState {
+  settings : AppSettings
+  notebooks : Array[NotebookSummary]
+  active_notebook : Notebook
+  storage_path : String
+} derive(Eq, ToJson, @json.FromJson)
+
+pub(all) struct Notebook {
+  schema_version : Int
+  id : String
+  title : String
+  pinned : Bool
+  archived : Bool
+  created_at : Int64
+  updated_at : Int64
+  cells : Array[NotebookCell]
+} derive(Eq, ToJson, @json.FromJson)
+
+pub(all) struct NotebookCell {
+  id : String
+  index : Int
+  kind : NotebookCellKind?
+  source : String
+  operation : String
+  response : SimplifyResponse?
+  elapsed_ms : Int
+  created_at : Int64
+} derive(Eq, ToJson, @json.FromJson)
+
+pub(all) enum NotebookCellKind {
+  Math
+  Markdown
+} derive(Eq, ToJson, @json.FromJson)
+
+pub(all) struct NotebookSummary {
+  id : String
+  title : String
+  preview : String
+  pinned : Bool
+  archived : Bool
+  created_at : Int64
+  updated_at : Int64
+  cell_count : Int
+  has_error : Bool
+} derive(Eq, ToJson, @json.FromJson)
+
+pub(all) struct ParserSettings {
+  relaxed : Bool
+  implicit_multiplication : Bool
+  caret_as_power : Bool
+} derive(Eq, ToJson, @json.FromJson)
+
+pub(all) struct SimplifyFailure {
+  message : String
+  phase : String
+} derive(Eq, ToJson, @json.FromJson)
+
+pub(all) enum SimplifyResponse {
+  Success(SimplifySuccess)
+  Failure(SimplifyFailure)
+} derive(Eq, ToJson, @json.FromJson)
+
+pub(all) struct SimplifySuccess {
+  input : String
+  parsed : String
+  output : String
+  latex : String
+  structural : String
+} derive(Eq, ToJson, @json.FromJson)
+
+// Type aliases
+
+// Traits
+

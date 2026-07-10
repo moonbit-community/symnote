@@ -1,0 +1,20 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "CAIMEOX/symnote"
+
+import {
+  "CAIMEOX/symnote/domain",
+}
+
+// Values
+pub fn simplify_source(String) -> @domain.SimplifyResponse
+
+pub fn simplify_source_with_settings(String, @domain.ParserSettings) -> @domain.SimplifyResponse
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits
+
