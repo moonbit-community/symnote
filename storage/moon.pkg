@@ -1,0 +1,14 @@
+import {
+  "CAIMEOX/symnote/domain",
+  "justjavac/ffi",
+  "moonbitlang/core/debug",
+  "moonbitlang/core/json",
+  "moonbitlang/x/fs",
+  "moonbitlang/x/sys",
+}
+
+supported_targets = "native"
+
+options(
+  "native-stub": [ "storage_native.c" ],
+)
