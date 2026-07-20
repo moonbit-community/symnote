@@ -49,6 +49,7 @@ const iconNames = [
   "download",
   "ellipsis",
   "file-text",
+  "import",
   "menu",
   "palette",
   "panel-right-open",

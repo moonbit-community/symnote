@@ -38,6 +38,23 @@ struct ImportBackupPayload {
 } derive(FromJson)
 
 ///|
+struct ExportNotebookPayload {
+  id : String
+  format : String
+} derive(FromJson)
+
+///|
+struct ImportNotebookPayload {
+  filename : String
+  content : String
+} derive(FromJson)
+
+///|
+struct ExportPathResponse {
+  path : String
+} derive(ToJson)
+
+///|
 fn[T] command_result(action : () -> T raise) -> Result[T, String] {
   try action() catch {
     error => Err(error.to_string())
@@ -59,6 +76,8 @@ pub fn extension() -> @proton_extension.Extension {
       @proton_command.AppCommandApiDescriptor::new("saveNotebook"),
       @proton_command.AppCommandApiDescriptor::new("deleteNotebook"),
       @proton_command.AppCommandApiDescriptor::new("saveSettings"),
+      @proton_command.AppCommandApiDescriptor::new("exportNotebook"),
+      @proton_command.AppCommandApiDescriptor::new("importNotebook"),
       @proton_command.AppCommandApiDescriptor::new("exportBackup"),
       @proton_command.AppCommandApiDescriptor::new("importBackup"),
       @proton_command.AppCommandApiDescriptor::new("resetStorage"),
@@ -85,8 +104,20 @@ pub fn extension() -> @proton_extension.Extension {
       context.op_result("saveSettings", fn(payload : SaveSettingsPayload) {
         command_result(() => @storage.save_settings(payload.settings))
       })
+      context.op_result("exportNotebook", fn(payload : ExportNotebookPayload) {
+        command_result(() => ExportPathResponse::{
+          path: @storage.export_notebook(payload.id, payload.format),
+        })
+      })
+      context.op_result("importNotebook", fn(payload : ImportNotebookPayload) {
+        command_result(() => {
+          @storage.import_notebook(payload.filename, payload.content)
+        })
+      })
       context.op_result("exportBackup", fn(_payload : EmptyPayload) {
-        command_result(() => @storage.export_backup())
+        command_result(() => ExportPathResponse::{
+          path: @storage.export_backup(),
+        })
       })
       context.op_result("importBackup", fn(payload : ImportBackupPayload) {
         command_result(() => @storage.import_backup(payload.content))

@@ -49,6 +49,9 @@ enum Msg {
   NotebookLoaded(Result[@domain.Notebook, String])
   CreateNotebook
   NotebookCreated(Result[@domain.Notebook, String])
+  ChooseNotebookImport
+  NotebookFileChosen(Result[NotebookFileSelection, String])
+  NotebookImported(Result[@domain.Notebook, String])
   TitleChanged(String)
   TogglePin
   Persist(Int, Bool)
@@ -71,6 +74,8 @@ enum Msg {
   OpenInspector(String)
   CloseInspector
   CopyText(String)
+  ExportNotebook(String)
+  NotebookExported(Result[String, String])
   ExportBackup
   BackupExported(Result[String, String])
   ImportTextChanged(String)
@@ -440,7 +445,9 @@ fn update(
       }
     BeginEdit(id) => {
       schedule_close_open_details_ffi()
-      if edit_is_dirty(model) && model.editing_cell_id != Some(id) {
+      if model.busy {
+        (@rabbita.none, model)
+      } else if edit_is_dirty(model) && model.editing_cell_id != Some(id) {
         (
           @rabbita.none,
           { ..model, error: Some("Save or cancel the current edit first.") },
@@ -462,7 +469,11 @@ fn update(
       }
     }
     EditSourceChanged(source) =>
-      (@rabbita.none, { ..model, editing_source: source })
+      if model.busy {
+        (@rabbita.none, model)
+      } else {
+        (@rabbita.none, { ..model, editing_source: source })
+      }
     CancelEdit =>
       (@rabbita.none, { ..model, editing_cell_id: None, editing_source: "" })
     SaveEdit => {
@@ -543,23 +554,26 @@ fn update(
         }
       }
     }
-    DeleteCell(id) => {
-      let now = browser_now()
-      let active = @domain.delete_notebook_cell(model.active, id, now)
-      commit_active_change(
-        emit,
-        {
-          ..model,
-          editing_cell_id: None,
-          editing_source: "",
-          pending_delete_cell_id: None,
-          inspector_cell_id: None,
-          confirm_action: None,
-          toast: Some("Block deleted"),
-        },
-        active,
-      )
-    }
+    DeleteCell(id) =>
+      if model.busy {
+        (@rabbita.none, model)
+      } else {
+        let now = browser_now()
+        let active = @domain.delete_notebook_cell(model.active, id, now)
+        commit_active_change(
+          emit,
+          {
+            ..model,
+            editing_cell_id: None,
+            editing_source: "",
+            pending_delete_cell_id: None,
+            inspector_cell_id: None,
+            confirm_action: None,
+            toast: Some("Block deleted"),
+          },
+          active,
+        )
+      }
     SelectNotebook(id) =>
       if model.busy || id == model.active.id {
         (@rabbita.none, { ..model, sidebar_open: false })
@@ -607,6 +621,8 @@ fn update(
               draft: "",
               editing_cell_id: None,
               editing_source: "",
+              inspector_cell_id: None,
+              confirm_action: None,
               pending_delete_cell_id: None,
               save_state: "Saved",
               revision: 0,
@@ -677,47 +693,147 @@ fn update(
         Err(message) =>
           (@rabbita.none, { ..model, busy: false, error: Some(message) })
       }
-    TitleChanged(title) => {
-      let revision = model.revision + 1
-      let active = { ..model.active, title, updated_at: browser_now() }
-      (
-        @rabbita.delay(emit(Persist(revision, false)), 450),
-        {
-          ..model,
-          active,
-          notebooks: summaries_with_notebook(model.notebooks, active),
-          revision,
-          save_state: "Unsaved",
-        },
-      )
-    }
-    TogglePin => {
-      schedule_close_open_details_ffi()
-      let revision = model.revision + 1
-      let active = {
-        ..model.active,
-        pinned: !model.active.pinned,
-        updated_at: browser_now(),
+    ChooseNotebookImport =>
+      if model.busy {
+        (@rabbita.none, model)
+      } else if edit_is_dirty(model) {
+        (
+          @rabbita.none,
+          { ..model, error: Some("Save or cancel the current edit first.") },
+        )
+      } else if notebook_is_unsaved(model) {
+        (
+          @rabbita.none,
+          { ..model, error: Some("Save notebook changes before importing.") },
+        )
+      } else if model.save_queue.in_flight {
+        (
+          @rabbita.none,
+          { ..model, error: Some("Wait for the current save to finish.") },
+        )
+      } else {
+        (
+          @rabbita.perform(result => emit(NotebookFileChosen(result)), async fn() noraise {
+            bridge_pick_notebook_file()
+          }),
+          { ..model, busy: true, save_state: "Choosing file", error: None },
+        )
       }
-      enqueue_persist(
-        emit,
-        {
-          ..model,
+    NotebookFileChosen(result) =>
+      match result {
+        Err(message) =>
+          (
+            @rabbita.none,
+            {
+              ..model,
+              busy: false,
+              save_state: "Import failed",
+              error: Some(message),
+            },
+          )
+        Ok(selection) =>
+          if selection.cancelled {
+            (@rabbita.none, { ..model, busy: false, save_state: "Saved" })
+          } else {
+            (
+              @rabbita.perform(result => emit(NotebookImported(result)), async fn() noraise {
+                bridge_import_notebook(selection.filename, selection.content)
+              }),
+              { ..model, save_state: "Importing" },
+            )
+          }
+      }
+    NotebookImported(result) =>
+      match result {
+        Ok(notebook) =>
+          (
+            @rabbita.none,
+            {
+              ..model,
+              busy: false,
+              active: notebook,
+              notebooks: summaries_with_notebook(model.notebooks, notebook),
+              draft: "",
+              composer_kind: @domain.Math,
+              editing_cell_id: None,
+              editing_source: "",
+              inspector_cell_id: None,
+              confirm_action: None,
+              pending_delete_cell_id: None,
+              search: "",
+              sidebar_open: false,
+              save_state: "Saved",
+              revision: 0,
+              save_queue: empty_save_queue(),
+              error: None,
+              toast: Some("Imported \{notebook.title}"),
+            },
+          )
+        Err(message) =>
+          (
+            @rabbita.none,
+            {
+              ..model,
+              busy: false,
+              save_state: "Import failed",
+              error: Some(message),
+            },
+          )
+      }
+    TitleChanged(title) =>
+      if model.busy {
+        (@rabbita.none, model)
+      } else {
+        let revision = model.revision + 1
+        let active = { ..model.active, title, updated_at: browser_now() }
+        (
+          @rabbita.delay(emit(Persist(revision, false)), 450),
+          {
+            ..model,
+            active,
+            notebooks: summaries_with_notebook(model.notebooks, active),
+            revision,
+            save_state: "Unsaved",
+          },
+        )
+      }
+    TogglePin =>
+      if model.busy {
+        (@rabbita.none, model)
+      } else {
+        schedule_close_open_details_ffi()
+        let revision = model.revision + 1
+        let active = {
+          ..model.active,
+          pinned: !model.active.pinned,
+          updated_at: browser_now(),
+        }
+        enqueue_persist(
+          emit,
+          {
+            ..model,
+            active,
+            notebooks: summaries_with_notebook(model.notebooks, active),
+            revision,
+          },
           active,
-          notebooks: summaries_with_notebook(model.notebooks, active),
           revision,
-        },
-        active,
-        revision,
-      )
-    }
+        )
+      }
     Persist(revision, force) =>
-      if revision != model.revision || (!model.settings.autosave && !force) {
+      if model.busy ||
+        revision != model.revision ||
+        (!model.settings.autosave && !force) {
         (@rabbita.none, model)
       } else {
         enqueue_persist(emit, model, model.active, revision)
       }
-    SaveNow => enqueue_persist(emit, model, model.active, model.revision)
+    SaveNow =>
+      if model.busy {
+        (@rabbita.none, model)
+      } else {
+        enqueue_persist(emit, model, model.active, model.revision)
+      }
     ActiveSaved(revision, result) => {
       let completed = match result {
         Ok(saved) => {
@@ -833,8 +949,60 @@ fn update(
       copy_text_ffi(text)
       (@rabbita.none, { ..model, toast: Some("Copied") })
     }
+    ExportNotebook(format) =>
+      if model.busy {
+        (@rabbita.none, model)
+      } else if edit_is_dirty(model) {
+        (
+          @rabbita.none,
+          { ..model, error: Some("Save or cancel the current edit first.") },
+        )
+      } else if notebook_is_unsaved(model) {
+        (
+          @rabbita.none,
+          { ..model, error: Some("Save notebook changes before exporting.") },
+        )
+      } else if model.save_queue.in_flight {
+        (
+          @rabbita.none,
+          { ..model, error: Some("Wait for the current save to finish.") },
+        )
+      } else {
+        schedule_close_open_details_ffi()
+        (
+          @rabbita.perform(result => emit(NotebookExported(result)), async fn() noraise {
+            bridge_export_notebook(model.active.id, format)
+          }),
+          { ..model, busy: true, save_state: "Exporting" },
+        )
+      }
+    NotebookExported(result) =>
+      match result {
+        Ok(path) =>
+          (
+            @rabbita.none,
+            {
+              ..model,
+              busy: false,
+              save_state: "Saved",
+              toast: Some("Notebook exported: \{path}"),
+            },
+          )
+        Err(message) =>
+          (
+            @rabbita.none,
+            {
+              ..model,
+              busy: false,
+              save_state: "Export failed",
+              error: Some(message),
+            },
+          )
+      }
     ExportBackup =>
-      if edit_is_dirty(model) {
+      if model.busy {
+        (@rabbita.none, model)
+      } else if edit_is_dirty(model) {
         (
           @rabbita.none,
           { ..model, error: Some("Save or cancel the current edit first.") },
@@ -882,9 +1050,15 @@ fn update(
           )
       }
     ImportTextChanged(content) =>
-      (@rabbita.none, { ..model, import_text: content })
+      if model.busy {
+        (@rabbita.none, model)
+      } else {
+        (@rabbita.none, { ..model, import_text: content })
+      }
     ImportBackup =>
-      if edit_is_dirty(model) {
+      if model.busy {
+        (@rabbita.none, model)
+      } else if edit_is_dirty(model) {
         (
           @rabbita.none,
           { ..model, error: Some("Save or cancel the current edit first.") },
@@ -926,7 +1100,9 @@ fn update(
       }
     AskDeleteCell(id) => {
       schedule_close_open_details_ffi()
-      if edit_is_dirty(model) && model.editing_cell_id != Some(id) {
+      if model.busy {
+        (@rabbita.none, model)
+      } else if edit_is_dirty(model) && model.editing_cell_id != Some(id) {
         (
           @rabbita.none,
           { ..model, error: Some("Save or cancel the current edit first.") },
@@ -944,10 +1120,18 @@ fn update(
     }
     AskConfirm(action) => {
       schedule_close_open_details_ffi()
-      (
-        @rabbita.none,
-        { ..model, confirm_action: Some(action), pending_delete_cell_id: None },
-      )
+      if model.busy {
+        (@rabbita.none, model)
+      } else {
+        (
+          @rabbita.none,
+          {
+            ..model,
+            confirm_action: Some(action),
+            pending_delete_cell_id: None,
+          },
+        )
+      }
     }
     CancelConfirm =>
       (
@@ -955,27 +1139,38 @@ fn update(
         { ..model, confirm_action: None, pending_delete_cell_id: None },
       )
     ConfirmAction =>
-      match model.confirm_action {
-        Some("delete") =>
-          (emit(DeleteActive), { ..model, confirm_action: None })
-        Some("reset") => (emit(ResetStorage), { ..model, confirm_action: None })
-        Some("delete-cell") =>
-          match model.pending_delete_cell_id {
-            Some(id) =>
-              (
-                emit(DeleteCell(id)),
-                { ..model, confirm_action: None, pending_delete_cell_id: None },
-              )
-            None => (@rabbita.none, { ..model, confirm_action: None })
-          }
-        _ =>
-          (
-            @rabbita.none,
-            { ..model, confirm_action: None, pending_delete_cell_id: None },
-          )
+      if model.busy {
+        (@rabbita.none, model)
+      } else {
+        match model.confirm_action {
+          Some("delete") =>
+            (emit(DeleteActive), { ..model, confirm_action: None })
+          Some("reset") =>
+            (emit(ResetStorage), { ..model, confirm_action: None })
+          Some("delete-cell") =>
+            match model.pending_delete_cell_id {
+              Some(id) =>
+                (
+                  emit(DeleteCell(id)),
+                  {
+                    ..model,
+                    confirm_action: None,
+                    pending_delete_cell_id: None,
+                  },
+                )
+              None => (@rabbita.none, { ..model, confirm_action: None })
+            }
+          _ =>
+            (
+              @rabbita.none,
+              { ..model, confirm_action: None, pending_delete_cell_id: None },
+            )
+        }
       }
     DeleteActive =>
-      if model.save_queue.in_flight {
+      if model.busy {
+        (@rabbita.none, model)
+      } else if model.save_queue.in_flight {
         (
           @rabbita.none,
           { ..model, error: Some("Wait for the current save to finish.") },
@@ -1002,7 +1197,9 @@ fn update(
           (@rabbita.none, { ..model, busy: false, error: Some(message) })
       }
     ResetStorage =>
-      if model.save_queue.in_flight {
+      if model.busy {
+        (@rabbita.none, model)
+      } else if model.save_queue.in_flight {
         (
           @rabbita.none,
           { ..model, error: Some("Wait for the current save to finish.") },

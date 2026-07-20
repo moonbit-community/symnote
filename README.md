@@ -73,6 +73,22 @@ DYLD_LIBRARY_PATH=$HOME/miniconda3/lib \
 moon -C symnote run cmd/main --target native
 ```
 
+## Notebook Exchange
+
+Use the import icon at the top of the notebook sidebar to open a
+`.symnote.json`, `.md`, or `.markdown` file. Every import creates a new
+notebook; it never overwrites the notebook currently open. Native SymNote
+files preserve the title, block types, source, and results while receiving
+fresh local notebook and block IDs. The imported copy starts unpinned and
+unarchived. For Markdown files, the first H1 becomes the notebook title and the
+remaining document becomes a Markdown block. If no H1 is present, the filename
+supplies the title and the document is preserved.
+
+The notebook menu exports either the native `.symnote.json` format or readable
+Markdown. Full workspace backup and restore remain in **Settings > Storage**;
+restoring a workspace backup replaces the local workspace rather than adding a
+single notebook.
+
 ## Verify
 
 ```bash

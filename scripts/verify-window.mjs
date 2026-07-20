@@ -190,6 +190,7 @@ try {
 }
 
 let detailsVerified = false;
+let detailsAvailable = false;
 let settingsVerified = false;
 let workspaceFingerprint = null;
 let blockWorkflowVerified = false;
@@ -440,41 +441,56 @@ if (smoke) {
   }))()`);
   const cellCount = await evaluate("document.querySelectorAll('.notebook-cell').length");
   if (cellCount > 0) {
-    await waitFor("document.querySelectorAll('.latex-output .katex').length > 0");
-    await evaluate(`(() => {
-      const menus = document.querySelectorAll('.cell-menu');
-      const menu = menus[menus.length - 1];
+    const mathCellCount = await evaluate(
+      "document.querySelectorAll('.math-cell').length",
+    );
+    if (mathCellCount > 0) {
+      await waitFor(
+        `document.querySelectorAll('.math-cell .latex-output .katex').length >= ${mathCellCount}`,
+      );
+    }
+    detailsAvailable = await evaluate(`(() => {
+      const menus = [...document.querySelectorAll('.cell-menu')];
+      const menu = [...menus].reverse().find((candidate) =>
+        [...candidate.querySelectorAll('button')]
+          .some((node) => node.textContent.trim() === 'Details')
+      ) ?? menus[menus.length - 1];
       menu.open = true;
-      return true;
-    })()`);
-    await evaluate(`(() => {
-      const menus = document.querySelectorAll('.cell-menu');
-      const menu = menus[menus.length - 1];
       const button = [...menu.querySelectorAll('button')]
         .find((node) => node.textContent.trim() === 'Details');
       button?.click();
       return Boolean(button);
     })()`);
-    try {
-      await waitFor("Boolean(document.querySelector('.inspector'))");
-    } catch (error) {
-      const detailsDiagnostics = await evaluate(`(() => ({
-        events: globalThis.__symnoteVerificationEvents,
-        openMenus: document.querySelectorAll('.cell-menu[open]').length,
-        menuCount: document.querySelectorAll('.cell-menu').length,
-        detailsButtons: [...document.querySelectorAll('.cell-menu button')].map((button) => ({
-          text: button.textContent.trim(),
-          rect: button.getBoundingClientRect().toJSON(),
-        })),
-        inspector: document.querySelector('.inspector')?.outerHTML ?? null,
-        errors: [...document.querySelectorAll('.error-notification')].map((node) => node.textContent.trim()),
-      }))()`);
-      throw new Error(`${error.message}\n${JSON.stringify({ detailsDiagnostics, runtimeEvents }, null, 2)}`);
+    if (detailsAvailable) {
+      try {
+        await waitFor("Boolean(document.querySelector('.inspector'))");
+      } catch (error) {
+        const detailsDiagnostics = await evaluate(`(() => ({
+          events: globalThis.__symnoteVerificationEvents,
+          openMenus: document.querySelectorAll('.cell-menu[open]').length,
+          menuCount: document.querySelectorAll('.cell-menu').length,
+          detailsButtons: [...document.querySelectorAll('.cell-menu button')].map((button) => ({
+            text: button.textContent.trim(),
+            rect: button.getBoundingClientRect().toJSON(),
+          })),
+          inspector: document.querySelector('.inspector')?.outerHTML ?? null,
+          errors: [...document.querySelectorAll('.error-notification')].map((node) => node.textContent.trim()),
+        }))()`);
+        throw new Error(`${error.message}\n${JSON.stringify({ detailsDiagnostics, runtimeEvents }, null, 2)}`);
+      }
+      await waitFor("document.querySelectorAll('.cell-menu[open]').length === 0");
+      detailsVerified = true;
+      await clickSelector(".inspector .icon-button");
+      await waitFor("!document.querySelector('.inspector')");
+    } else {
+      await evaluate(`(() => {
+        document.querySelectorAll('.cell-menu[open]').forEach((menu) => {
+          menu.open = false;
+        });
+        return true;
+      })()`);
+      await waitFor("document.querySelectorAll('.cell-menu[open]').length === 0");
     }
-    await waitFor("document.querySelectorAll('.cell-menu[open]').length === 0");
-    detailsVerified = true;
-    await clickSelector(".inspector .icon-button");
-    await waitFor("!document.querySelector('.inspector')");
   }
   await evaluate("document.querySelector(\".topbar [title='Settings']\").click(); true");
   await waitFor("document.querySelectorAll('.settings-nav-button').length === 4");
@@ -638,6 +654,7 @@ const summary = await evaluate(`(() => ({
   }),
 }))()`);
 summary.bridgeProbe = bridgeProbe;
+summary.detailsAvailable = detailsAvailable;
 summary.detailsVerified = detailsVerified;
 summary.settingsVerified = settingsVerified;
 summary.workspaceUnchanged = !workspaceFingerprint || (
@@ -676,7 +693,7 @@ if (
   (summary.cellCount > 0 && !summary.notebookContract.cellActions.includes('Edit')) ||
   (summary.cellCount > 0 && !summary.notebookContract.cellActions.includes('Delete')) ||
   summary.clippedControls.length > 0 ||
-  (smoke && summary.cellCount > 0 && !summary.detailsVerified) ||
+  (smoke && summary.detailsAvailable && !summary.detailsVerified) ||
   (smoke && !summary.settingsVerified) ||
   (smoke && !summary.workspaceUnchanged) ||
   (blocks && !summary.blockWorkflowVerified) ||

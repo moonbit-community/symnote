@@ -323,6 +323,12 @@ textarea::placeholder {
   margin-bottom: 7px;
 }
 
+.sidebar-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
 .sidebar-title {
   margin: 0;
   font-size: 12px;

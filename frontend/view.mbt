@@ -110,14 +110,24 @@ fn sidebar_view(emit : @rabbita.Emit[Msg], model : Model) -> @html.Html {
     header(class="sidebar-header", [
       div(class="sidebar-heading-row", [
         h1(class="sidebar-title", "Notebooks"),
-        button(
-          class="icon-button new-notebook",
-          type_="button",
-          title="New notebook",
-          disabled=model.busy,
-          on_click=emit(CreateNotebook),
-          [ui_icon("plus")],
-        ),
+        div(class="sidebar-heading-actions", [
+          button(
+            class="icon-button import-notebook",
+            type_="button",
+            title="Import notebook",
+            disabled=model.busy,
+            on_click=emit(ChooseNotebookImport),
+            [ui_icon("import")],
+          ),
+          button(
+            class="icon-button new-notebook",
+            type_="button",
+            title="New notebook",
+            disabled=model.busy,
+            on_click=emit(CreateNotebook),
+            [ui_icon("plus")],
+          ),
+        ]),
       ]),
       div(class="search-field", [
         ui_icon("search"),
@@ -195,6 +205,7 @@ fn notebook_header(emit : @rabbita.Emit[Msg], model : Model) -> @html.Html {
         value=model.active.title,
         placeholder="Untitled",
         on_input=value => emit(TitleChanged(value)),
+        attrs=@html.Attrs::build().disabled(model.busy),
         nothing,
       ),
       p(class="notebook-subtitle", [
@@ -212,17 +223,26 @@ fn notebook_header(emit : @rabbita.Emit[Msg], model : Model) -> @html.Html {
         ui_icon("ellipsis"),
       ]),
       div(class="popover-menu notebook-popover", [
-        button(type_="button", on_click=emit(TogglePin), [
+        button(type_="button", disabled=model.busy, on_click=emit(TogglePin), [
           ui_icon(if model.active.pinned { "pin-off" } else { "pin" }),
           span(if model.active.pinned { "Unpin" } else { "Pin" }),
         ]),
-        button(type_="button", on_click=emit(ExportBackup), [
-          ui_icon("download"),
-          span("Export workspace"),
-        ]),
+        button(
+          type_="button",
+          disabled=model.busy,
+          on_click=emit(ExportNotebook("symnote")),
+          [ui_icon("download"), span("Export Notebook")],
+        ),
+        button(
+          type_="button",
+          disabled=model.busy,
+          on_click=emit(ExportNotebook("markdown")),
+          [ui_icon("file-text"), span("Export as Markdown")],
+        ),
         button(
           class="danger-command",
           type_="button",
+          disabled=model.busy,
           on_click=emit(AskConfirm("delete")),
           [ui_icon("trash-2"), span("Delete")],
         ),
@@ -261,6 +281,7 @@ fn failure_output(error : @domain.SimplifyFailure) -> @html.Html {
 ///|
 fn cell_menu(
   emit : @rabbita.Emit[Msg],
+  model : Model,
   cell : @domain.NotebookCell,
 ) -> @html.Html {
   let (plain, latex, has_details) = match cell.response {
@@ -271,33 +292,45 @@ fn cell_menu(
   details(class="cell-menu", [
     summary(class="cell-menu-trigger", title="Block menu", [ui_icon("ellipsis")]),
     div(class="popover-menu cell-popover", [
-      button(type_="button", on_click=emit(BeginEdit(cell.id)), [
-        ui_icon("pencil"),
-        span("Edit"),
-      ]),
-      button(type_="button", on_click=emit(CopyText(plain)), [
-        ui_icon("copy"),
-        span(if cell.response is None { "Copy text" } else { "Copy result" }),
-      ]),
+      button(
+        type_="button",
+        disabled=model.busy,
+        on_click=emit(BeginEdit(cell.id)),
+        [ui_icon("pencil"), span("Edit")],
+      ),
+      button(
+        type_="button",
+        disabled=model.busy,
+        on_click=emit(CopyText(plain)),
+        [
+          ui_icon("copy"),
+          span(if cell.response is None { "Copy text" } else { "Copy result" }),
+        ],
+      ),
       if latex != "" {
-        button(type_="button", on_click=emit(CopyText(latex)), [
-          ui_icon("braces"),
-          span("Copy LaTeX"),
-        ])
+        button(
+          type_="button",
+          disabled=model.busy,
+          on_click=emit(CopyText(latex)),
+          [ui_icon("braces"), span("Copy LaTeX")],
+        )
       } else {
         nothing
       },
       if has_details {
-        button(type_="button", on_click=emit(OpenInspector(cell.id)), [
-          ui_icon("panel-right-open"),
-          span("Details"),
-        ])
+        button(
+          type_="button",
+          disabled=model.busy,
+          on_click=emit(OpenInspector(cell.id)),
+          [ui_icon("panel-right-open"), span("Details")],
+        )
       } else {
         nothing
       },
       button(
         class="danger-command",
         type_="button",
+        disabled=model.busy,
         on_click=emit(AskDeleteCell(cell.id)),
         [ui_icon("trash-2"), span("Delete")],
       ),
@@ -337,6 +370,7 @@ fn block_editor(
       value=model.editing_source,
       rows=if markdown { 6 } else { 3 },
       autofocus=true,
+      disabled=model.busy,
       on_input=value => emit(EditSourceChanged(value)),
       attrs=block_key_attrs(emit, SaveEdit, markdown),
       nothing,
@@ -346,6 +380,7 @@ fn block_editor(
         class="icon-button",
         type_="button",
         title="Cancel editing",
+        disabled=model.busy,
         on_click=emit(CancelEdit),
         [ui_icon("x")],
       ),
@@ -406,7 +441,7 @@ fn notebook_cell(
     if model.editing_cell_id == Some(cell.id) {
       nothing
     } else {
-      cell_menu(emit, cell)
+      cell_menu(emit, model, cell)
     },
   ])
 }
@@ -423,6 +458,7 @@ fn composer_mode_button(
     class=selected_class("composer-mode-button", model.composer_kind == kind),
     type_="button",
     title=title_text,
+    disabled=model.busy,
     on_click=emit(SetComposerKind(kind)),
     [ui_icon(icon_name)],
   )
@@ -735,8 +771,9 @@ fn storage_settings(emit : @rabbita.Emit[Msg], model : Model) -> @html.Html {
       button(
         class="command-button emphasized",
         type_="button",
+        disabled=model.busy,
         on_click=emit(ExportBackup),
-        [ui_icon("download"), span("Export")],
+        [ui_icon("download"), span("Export workspace")],
       ),
     ]),
     section(class="settings-section", [
@@ -746,12 +783,14 @@ fn storage_settings(emit : @rabbita.Emit[Msg], model : Model) -> @html.Html {
         class="backup-editor",
         value=model.import_text,
         rows=7,
+        disabled=model.busy,
         on_input=value => emit(ImportTextChanged(value)),
         nothing,
       ),
       button(
         class="command-button",
         type_="button",
+        disabled=model.busy,
         on_click=emit(ImportBackup),
         [ui_icon("upload"), span("Import")],
       ),
@@ -760,6 +799,7 @@ fn storage_settings(emit : @rabbita.Emit[Msg], model : Model) -> @html.Html {
       button(
         class="danger-button",
         type_="button",
+        disabled=model.busy,
         on_click=emit(AskConfirm("reset")),
         [ui_icon("rotate-ccw"), span("Reset workspace")],
       ),

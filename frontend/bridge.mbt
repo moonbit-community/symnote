@@ -42,7 +42,31 @@ struct ImportBackupRequest {
 } derive(ToJson)
 
 ///|
+struct ExportNotebookRequest {
+  id : String
+  format : String
+} derive(ToJson)
+
+///|
+struct ImportNotebookRequest {
+  filename : String
+  content : String
+} derive(ToJson)
+
+///|
 struct EmptyRequest {} derive(ToJson)
+
+///|
+struct NotebookFileSelection {
+  cancelled : Bool
+  filename : String
+  content : String
+} derive(FromJson)
+
+///|
+struct ExportPathResponse {
+  path : String
+} derive(FromJson)
 
 ///|
 extern "js" fn invoke_command_ffi(
@@ -84,6 +108,45 @@ extern "js" fn invoke_command_ffi(
   #|       );
   #|   };
   #|   invoke();
+  #| })
+
+///|
+extern "js" fn pick_notebook_file_ffi() -> @js.Promise =
+  #| () => new Promise((resolve, reject) => {
+  #|   const input = document.createElement("input");
+  #|   input.type = "file";
+  #|   input.accept = ".symnote.json,.md,.markdown,application/json,text/markdown";
+  #|   input.style.display = "none";
+  #|   document.body.appendChild(input);
+  #|   let settled = false;
+  #|   const finish = value => {
+  #|     if (settled) return;
+  #|     settled = true;
+  #|     input.remove();
+  #|     resolve(JSON.stringify(value));
+  #|   };
+  #|   input.addEventListener("cancel", () => {
+  #|     finish({ cancelled: true, filename: "", content: "" });
+  #|   }, { once: true });
+  #|   input.addEventListener("change", async () => {
+  #|     const file = input.files?.[0];
+  #|     if (!file) {
+  #|       finish({ cancelled: true, filename: "", content: "" });
+  #|       return;
+  #|     }
+  #|     if (file.size > 16 * 1024 * 1024) {
+  #|       input.remove();
+  #|       reject(new Error("Notebook files must be smaller than 16 MB."));
+  #|       return;
+  #|     }
+  #|     try {
+  #|       finish({ cancelled: false, filename: file.name, content: await file.text() });
+  #|     } catch (error) {
+  #|       input.remove();
+  #|       reject(new Error(`Could not read ${file.name}: ${String(error?.message ?? error)}`));
+  #|     }
+  #|   }, { once: true });
+  #|   input.click();
   #| })
 
 ///|
@@ -203,8 +266,57 @@ async fn bridge_save_settings(
 }
 
 ///|
+async fn bridge_export_notebook(
+  id : String,
+  format : String,
+) -> Result[String, String] noraise {
+  let response : Result[ExportPathResponse, String] = invoke_command(
+    "exportNotebook",
+    ExportNotebookRequest::{ id, format },
+  )
+  match response {
+    Ok(value) => Ok(value.path)
+    Err(error) => Err(error)
+  }
+}
+
+///|
+async fn bridge_import_notebook(
+  filename : String,
+  content : String,
+) -> Result[@domain.Notebook, String] noraise {
+  invoke_command("importNotebook", ImportNotebookRequest::{ filename, content })
+}
+
+///|
+async fn bridge_pick_notebook_file() -> Result[NotebookFileSelection, String] noraise {
+  let raw_result : Result[@js.Value, String] = try
+    pick_notebook_file_ffi().wait()
+  catch {
+    error => Err(error.to_string())
+  } noraise {
+    value => Ok(value)
+  }
+  let raw_value = match raw_result {
+    Ok(value) => value
+    Err(error) => return Err(error)
+  }
+  let raw : String = raw_value.cast()
+  Ok(@json.from_json(@json.parse(raw))) catch {
+    error => Err("Could not read the selected notebook: \{error}")
+  }
+}
+
+///|
 async fn bridge_export_backup() -> Result[String, String] noraise {
-  invoke_command("exportBackup", EmptyRequest::{  })
+  let response : Result[ExportPathResponse, String] = invoke_command(
+    "exportBackup",
+    EmptyRequest::{  },
+  )
+  match response {
+    Ok(value) => Ok(value.path)
+    Err(error) => Err(error)
+  }
 }
 
 ///|
