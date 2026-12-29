@@ -1,0 +1,363 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/encoding/base64",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+/// Build the SymNote frontend bundle, local KaTeX assets, Lucide icon CSS, and
+/// self-contained `app/bundle.html`.
+
+///|
+async fn find_root_from(start : String) -> @path.Path? {
+  let mut dir = @path.Path(start).resolve()
+  while true {
+    let has_index = @fs.exists(
+      dir.join(@path.Path("app/index.html")).to_string(),
+    )
+    let has_mod = @fs.exists(dir.join(@path.Path("moon.mod")).to_string())
+    if has_index && has_mod {
+      return Some(dir)
+    }
+    let parent = dir.dirname()
+    if parent == dir {
+      break
+    }
+    dir = parent
+  }
+  None
+}
+
+///|
+async fn find_repo_root() -> @path.Path {
+  let cwd = @env.current_dir().unwrap_or(".")
+  if find_root_from(cwd) is Some(root) {
+    return root
+  }
+  let args = @env.args()
+  if args.length() > 0 {
+    let arg0 = args[0]
+    if find_root_from(arg0) is Some(root) {
+      return root
+    }
+  }
+  fail("Could not locate SymNote repository root.")
+}
+
+///|
+fn font_mime(name : StringView) -> String {
+  if name.has_suffix(".woff2") {
+    "font/woff2"
+  } else if name.has_suffix(".woff") {
+    "font/woff"
+  } else {
+    "font/ttf"
+  }
+}
+
+///|
+async fn inline_katex_fonts(
+  katex_css : String,
+  katex_root : @path.Path,
+) -> String {
+  let prefix = "url(fonts/"
+  let buf = StringBuilder(capacity=katex_css.length())
+  let mut rest = katex_css[:]
+  while rest.find(prefix) is Some(idx) {
+    buf.write_stringview(rest[:idx])
+    let after_prefix = rest[idx + prefix.length():]
+    match after_prefix.find(")") {
+      Some(end_idx) if end_idx > 0 => {
+        let name = after_prefix[:end_idx]
+        let font_path = katex_root
+          .join(@path.Path("fonts"))
+          .join(@path.Path(name.to_owned()))
+          .to_string()
+        let font_bytes = @fs.read_binary(font_path)
+        let data = @base64.encode(font_bytes)
+        buf.write_string("url(data:\{font_mime(name)};base64,\{data})")
+        rest = after_prefix[end_idx + 1:]
+      }
+      Some(end_idx) => {
+        buf.write_stringview(rest[idx:idx + prefix.length() + end_idx + 1])
+        rest = after_prefix[end_idx + 1:]
+      }
+      None => {
+        buf.write_stringview(rest[idx:])
+        rest = rest[rest.length():]
+      }
+    }
+  }
+  buf.write_stringview(rest)
+  buf.to_string()
+}
+
+///|
+fn matches_closing_script(source : String, offset : Int32) -> Bool {
+  let target = "</script"
+  if offset + target.length() > source.length() {
+    return false
+  }
+  for i in 0..<target.length() {
+    let ch = source.code_unit_at(offset + i)
+    let lower = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+    if lower != target.code_unit_at(i) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn escape_script(source : String) -> String {
+  let buf = StringBuilder(capacity=source.length())
+  let len = source.length()
+  let mut i = 0
+  let mut chunk_start = 0
+  while i < len {
+    if source.code_unit_at(i) == 60 && matches_closing_script(source, i) {
+      if chunk_start < i {
+        buf.write_stringview(source[chunk_start:i])
+      }
+      buf.write_string("<\\/script")
+      i += 8
+      chunk_start = i
+    } else {
+      i += 1
+    }
+  }
+  if chunk_start < len {
+    buf.write_stringview(source[chunk_start:len])
+  }
+  buf.to_string()
+}
+
+///|
+fn replace_first(
+  source : String,
+  pattern : String,
+  replacement : String,
+) -> String {
+  match source.find(pattern) {
+    Some(idx) => {
+      let buf = StringBuilder(capacity=source.length() + replacement.length())
+      buf.write_stringview(source[:idx])
+      buf.write_string(replacement)
+      buf.write_stringview(source[idx + pattern.length():])
+      buf.to_string()
+    }
+    None => source
+  }
+}
+
+///|
+async fn resolve_esbuild(root : @path.Path) -> String {
+  let unix_bin = root.join(@path.Path("node_modules/.bin/esbuild")).to_string()
+  if @fs.exists(unix_bin) {
+    return unix_bin
+  }
+  let win_bin = root
+    .join(@path.Path("node_modules/.bin/esbuild.cmd"))
+    .to_string()
+  if @fs.exists(win_bin) {
+    return win_bin
+  }
+  "esbuild"
+}
+
+///|
+fn print_usage() -> Unit {
+  let usage =
+    #|Usage: moon run scripts/build-frontend.mbtx
+    #|
+    #|Builds the MoonBit JS frontend, generates Lucide icon CSS, bundles the
+    #|Markdown/KaTeX renderer with esbuild, and writes app/bundle.html.
+  println(usage)
+}
+
+///|
+fn main {
+  let args = @env.args()
+  for i in 1..<args.length() {
+    if args[i] == "--help" || args[i] == "-h" {
+      print_usage()
+      return
+    }
+  }
+  let root = find_repo_root()
+  let build_result = @process.run(
+    "moon",
+    ["build", "frontend", "--target", "js", "--release", "--warn-list", "-20"],
+    cwd=root.to_string(),
+    stdin=Inherit,
+    stdout=Inherit,
+    stderr=Inherit,
+    accepted_exit_code=fn(_) { true },
+  )
+  if build_result.exit_code != 0 {
+    @env.exit(build_result.exit_code)
+  }
+
+  let frontend_candidates = [
+    root
+    .join(
+      @path.Path("_build/js/release/build/CAIMEOX/symnote/frontend/frontend.js"),
+    )
+    .normalize()
+    .to_string(),
+    root
+    .join(
+      @path.Path(
+        "../_build/js/release/build/CAIMEOX/symnote/frontend/frontend.js",
+      ),
+    )
+    .normalize()
+    .to_string(),
+  ]
+  let mut frontend_source : String? = None
+  for candidate in frontend_candidates {
+    if @fs.exists(candidate) {
+      frontend_source = Some(candidate)
+      break
+    }
+  }
+  let frontend_source = match frontend_source {
+    Some(path) => path
+    None => fail("MoonBit frontend output was not found.")
+  }
+
+  let katex_root = root.join(@path.Path("node_modules/katex/dist"))
+  if !@fs.exists(katex_root.join(@path.Path("katex.min.js")).to_string()) {
+    fail("KaTeX is missing. Run npm install in symnote first.")
+  }
+
+  let generated_dir = root.join(@path.Path("app/generated"))
+  @fs.mkdir(generated_dir.to_string(), recursive=true, allow_existing=true)
+  let frontend_js = @fs.read_text(frontend_source)
+  @fs.write_text(
+    generated_dir.join(@path.Path("frontend.js")).to_string(),
+    frontend_js,
+    create_mode=CreateOrTruncate,
+  )
+
+  let lucide_root = root.join(@path.Path("node_modules/lucide-static/icons"))
+  let icon_names = [
+    "braces", "calculator", "check", "copy", "database", "download", "ellipsis",
+    "file-text", "import", "menu", "palette", "panel-right-open", "pencil", "pilcrow",
+    "pin", "pin-off", "play", "plus", "rotate-ccw", "save", "search", "settings",
+    "sigma", "trash-2", "upload", "wrench", "x",
+  ]
+  let icon_rules : Array[String] = []
+  for name in icon_names {
+    let icon_path = lucide_root.join(@path.Path("\{name}.svg")).to_string()
+    if !@fs.exists(icon_path) {
+      fail("Lucide icon \{name} was not found.")
+    }
+    let svg = @fs.read_text(icon_path).replace_all(
+      old="currentColor",
+      new="black",
+    )
+    let data = @base64.encode(@utf8.encode(svg))
+    icon_rules.push(
+      ".ui-icon[data-icon=\"\{name}\"]{--ui-icon:url(\"data:image/svg+xml;base64,\{data}\")}",
+    )
+  }
+  let icon_css = icon_rules.join("\n")
+  @fs.write_text(
+    generated_dir.join(@path.Path("icons.css")).to_string(),
+    icon_css,
+    create_mode=CreateOrTruncate,
+  )
+
+  let esbuild_bin = resolve_esbuild(root)
+  let markdown_entry = root
+    .join(@path.Path("app/markdown-renderer.mjs"))
+    .to_string()
+  let markdown_out = generated_dir.join(@path.Path("markdown.js")).to_string()
+  let esbuild_result = @process.run(
+    esbuild_bin,
+    [
+      markdown_entry,
+      "--outfile=\{markdown_out}",
+      "--bundle",
+      "--format=iife",
+      "--platform=browser",
+      "--target=chrome120",
+      "--minify",
+      "--log-level=warning",
+    ],
+    cwd=root.to_string(),
+    stdin=Inherit,
+    stdout=Inherit,
+    stderr=Inherit,
+    accepted_exit_code=fn(_) { true },
+  )
+  if esbuild_result.exit_code != 0 {
+    @env.exit(esbuild_result.exit_code)
+  }
+
+  let katex_css = inline_katex_fonts(
+    @fs.read_text(katex_root.join(@path.Path("katex.min.css")).to_string()),
+    katex_root,
+  )
+  let app_css = @fs.read_text(root.join(@path.Path("app/app.css")).to_string())
+  let katex_js = @fs.read_text(
+    katex_root.join(@path.Path("katex.min.js")).to_string(),
+  )
+  let loader_js = @fs.read_text(
+    root.join(@path.Path("app/katex-loader.js")).to_string(),
+  )
+  let markdown_js = @fs.read_text(markdown_out)
+  let index_html = @fs.read_text(
+    root.join(@path.Path("app/index.html")).to_string(),
+  )
+
+  let mut bundle = index_html
+  bundle = replace_first(
+    bundle,
+    "<link rel=\"stylesheet\" href=\"./vendor/katex/katex.min.css\" />",
+    "<style data-asset=\"katex\">\{katex_css}</style>",
+  )
+  bundle = replace_first(
+    bundle,
+    "<link rel=\"stylesheet\" href=\"./app.css\" />",
+    "<style data-asset=\"symnote\">\{app_css}</style>",
+  )
+  bundle = replace_first(
+    bundle,
+    "<link rel=\"stylesheet\" href=\"./generated/icons.css\" />",
+    "<style data-asset=\"lucide\">\{icon_css}</style>",
+  )
+  bundle = replace_first(
+    bundle,
+    "<script defer src=\"./vendor/katex/katex.min.js\"></script>",
+    "<script>\{escape_script(katex_js)}</script>",
+  )
+  bundle = replace_first(
+    bundle,
+    "<script defer src=\"./generated/markdown.js\"></script>",
+    "<script>\{escape_script(markdown_js)}</script>",
+  )
+  bundle = replace_first(
+    bundle,
+    "<script defer src=\"./katex-loader.js\"></script>",
+    "<script>\{escape_script(loader_js)}</script>",
+  )
+  bundle = replace_first(
+    bundle,
+    "<script defer src=\"./generated/frontend.js\"></script>",
+    "<script>document.addEventListener(\"DOMContentLoaded\", () => {\n\{escape_script(frontend_js)}\n}, { once: true });</script>",
+  )
+  @fs.write_text(
+    root.join(@path.Path("app/bundle.html")).to_string(),
+    bundle,
+    create_mode=CreateOrTruncate,
+  )
+
+  println("SymNote frontend, local KaTeX, and native bundle are ready.")
+}

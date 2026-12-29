@@ -1,0 +1,1299 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/websocket",
+  "moonbitlang/core/encoding/base64",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+/// Verify a running SymNote desktop window over Chrome DevTools Protocol (CDP).
+
+///|
+priv struct CdpClient {
+  conn : @websocket.Conn
+  mut next_id : Int32
+  runtime_events : Array[Json]
+}
+
+///|
+async fn CdpClient::connect(ws_url : String) -> CdpClient {
+  let conn = @websocket.connect(ws_url)
+  { conn, next_id: 1, runtime_events: [], }
+}
+
+///|
+fn CdpClient::close(self : CdpClient) -> Unit {
+  self.conn.close()
+}
+
+///|
+async fn CdpClient::command(
+  self : CdpClient,
+  method_name : String,
+  params~ : Json = Json::empty_object(),
+) -> Json {
+  let id = self.next_id
+  self.next_id += 1
+  let payload = Json::object({
+    "id": Json::number(id.to_double()),
+    "method": Json::string(method_name),
+    "params": params,
+  })
+  self.conn.send_text(payload.stringify())
+  while true {
+    let msg = self.conn.recv()
+    let text = msg.text.read_all()
+    let parsed = @json.parse(text)
+    if parsed is Object(map) {
+      if map.get("id") is Some(Number(msg_id, ..)) && msg_id.to_int() == id {
+        match map.get("error") {
+          Some(Object(err_map)) => {
+            let err_msg = match err_map.get("message") {
+              Some(String(s)) => s
+              _ => Json::object(err_map).stringify()
+            }
+            fail(err_msg)
+          }
+          Some(err_val) => fail(err_val.stringify())
+          None => return map.get("result").unwrap_or(Json::empty_object())
+        }
+      }
+      if map.get("method") is Some(String(ev)) &&
+        (ev == "Runtime.exceptionThrown" || ev == "Runtime.consoleAPICalled") {
+        self.runtime_events.push(parsed)
+      }
+    }
+  }
+  Json::null()
+}
+
+///|
+async fn CdpClient::evaluate(self : CdpClient, expression : String) -> Json {
+  let response = self.command(
+    "Runtime.evaluate",
+    params=Json::object({
+      "expression": Json::string(expression),
+      "awaitPromise": Json::boolean(true),
+      "returnByValue": Json::boolean(true),
+    }),
+  )
+  if response is Object(map) {
+    match map.get("exceptionDetails") {
+      Some(Object(details)) => {
+        let text = match details.get("text") {
+          Some(String(s)) => s
+          _ => Json::object(details).stringify()
+        }
+        fail(text)
+      }
+      Some(Null) | None => ()
+      Some(other) => fail(other.stringify())
+    }
+    if map.get("result") is Some(Object(result_map)) {
+      return result_map.get("value").unwrap_or(Json::null())
+    }
+  }
+  Json::null()
+}
+
+///|
+fn is_truthy(val : Json) -> Bool {
+  match val {
+    Null | False => false
+    True => true
+    Number(n, ..) => n != 0.0 && !n.is_nan()
+    String(s) => s != ""
+    Array(_) | Object(_) => true
+  }
+}
+
+///|
+async fn CdpClient::wait_for(
+  self : CdpClient,
+  expression : String,
+  timeout_ms~ : Int64 = 8000L,
+) -> Unit {
+  let deadline = @async.now() + timeout_ms
+  while @async.now() < deadline {
+    if is_truthy(self.evaluate(expression)) {
+      return
+    }
+    @async.sleep(100)
+  }
+  fail("Timed out waiting for: \{expression}")
+}
+
+///|
+fn json_get(obj : Json, key : String) -> Json? {
+  match obj {
+    Object(map) => map.get(key)
+    _ => None
+  }
+}
+
+///|
+fn json_string(obj : Json, key : String) -> String? {
+  match json_get(obj, key) {
+    Some(String(s)) => Some(s)
+    _ => None
+  }
+}
+
+///|
+fn json_bool(obj : Json, key : String) -> Bool? {
+  match json_get(obj, key) {
+    Some(True) => Some(true)
+    Some(False) => Some(false)
+    _ => None
+  }
+}
+
+///|
+fn json_number(obj : Json, key : String) -> Double? {
+  match json_get(obj, key) {
+    Some(Number(n, ..)) => Some(n)
+    _ => None
+  }
+}
+
+///|
+fn json_array(obj : Json, key : String) -> Array[Json]? {
+  match json_get(obj, key) {
+    Some(Array(arr)) => Some(arr)
+    _ => None
+  }
+}
+
+///|
+fn json_str_literal(s : String) -> String {
+  Json::string(s).stringify()
+}
+
+///|
+async fn CdpClient::click_expression(
+  self : CdpClient,
+  element_expression : String,
+) -> Unit {
+  let point = self.evaluate(
+    "(() => {\n" +
+    "  const element = \{element_expression};\n" +
+    "  if (!element) return null;\n" +
+    "  const rect = element.getBoundingClientRect();\n" +
+    "  return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };\n" +
+    "})()",
+  )
+  let (x, y) = match (json_number(point, "x"), json_number(point, "y")) {
+    (Some(x), Some(y)) => (x, y)
+    _ => fail("Element was not found: \{element_expression}")
+  }
+  let _ = self.command(
+    "Input.dispatchMouseEvent",
+    params=Json::object({
+      "type": Json::string("mousePressed"),
+      "x": Json::number(x),
+      "y": Json::number(y),
+      "button": Json::string("left"),
+      "clickCount": Json::number(1.0),
+    }),
+  )
+  let _ = self.command(
+    "Input.dispatchMouseEvent",
+    params=Json::object({
+      "type": Json::string("mouseReleased"),
+      "x": Json::number(x),
+      "y": Json::number(y),
+      "button": Json::string("left"),
+      "clickCount": Json::number(1.0),
+    }),
+  )
+}
+
+///|
+async fn CdpClient::click_selector(self : CdpClient, selector : String) -> Unit {
+  self.click_expression("document.querySelector(\{json_str_literal(selector)})")
+}
+
+///|
+async fn CdpClient::click_cell_menu_item(
+  self : CdpClient,
+  label : String,
+  menu_index~ : Int32 = 0,
+) -> Unit {
+  let _ = self.evaluate(
+    "(() => {\n" +
+    "  const menu = document.querySelectorAll('.cell-menu')[\{menu_index}];\n" +
+    "  if (!menu) return false;\n" +
+    "  menu.open = true;\n" +
+    "  return true;\n" +
+    "})()",
+  )
+  self.wait_for("Boolean(document.querySelector('.cell-menu[open]'))")
+  let menu_fits_viewport = self.evaluate(
+    "(() => {\n" +
+    "  const menu = document.querySelectorAll('.cell-menu')[\{menu_index}];\n" +
+    "  const popover = menu?.querySelector('.cell-popover');\n" +
+    "  if (!popover) return false;\n" +
+    "  const rect = popover.getBoundingClientRect();\n" +
+    "  return rect.left >= -1 && rect.right <= innerWidth + 1 &&\n" +
+    "    rect.top >= -1 && rect.bottom <= innerHeight + 1;\n" +
+    "})()",
+  )
+  if !is_truthy(menu_fits_viewport) {
+    fail("Cell menu \{menu_index} is clipped by the viewport.")
+  }
+  self.click_expression(
+    "(() => {\n" +
+    "  const menu = document.querySelectorAll('.cell-menu')[\{menu_index}];\n" +
+    "  return [...menu.querySelectorAll('button')]\n" +
+    "    .find((button) => button.textContent.trim() === \{json_str_literal(label)});\n" +
+    "})()",
+  )
+}
+
+///|
+async fn CdpClient::fill_selector(
+  self : CdpClient,
+  selector : String,
+  value : String,
+) -> Unit {
+  let _ = self.evaluate(
+    "(() => {\n" +
+    "  const element = document.querySelector(\{json_str_literal(selector)});\n" +
+    "  if (!element) return false;\n" +
+    "  element.focus();\n" +
+    "  element.select();\n" +
+    "  return true;\n" +
+    "})()",
+  )
+  let _ = self.command(
+    "Input.insertText",
+    params=Json::object({ "text": Json::string(value) }),
+  )
+}
+
+///|
+async fn CdpClient::read_persisted_active_notebook(self : CdpClient) -> Json {
+  self.evaluate(
+    (
+      #|(async () => {
+      #|  const state = await globalThis.__MoonBit__.symnote.bootstrap({ active_id: '' });
+      #|  return globalThis.__MoonBit__.symnote.loadNotebook({ id: state.active_notebook.id });
+      #|})()
+    ),
+  )
+}
+
+///|
+async fn canonical_temp_roots() -> Array[String] {
+  let candidates : Array[String] = []
+  for key in ["TMPDIR", "TEMP", "TMP"] {
+    if @env.get_env_var(key) is Some(dir) && dir != "" {
+      candidates.push(dir)
+    }
+  }
+  candidates.push("/tmp")
+  let roots : Array[String] = []
+  for candidate in candidates {
+    let resolved = Some(@fs.realpath(candidate)) catch { _ => None }
+    if resolved is Some(path) && !roots.contains(path) {
+      roots.push(path)
+    }
+  }
+  roots
+}
+
+///|
+fn array_contains_string(arr : Array[Json], target : String) -> Bool {
+  for item in arr {
+    if item is String(s) && s == target {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn print_usage() -> Unit {
+  let usage =
+    #|Usage: moon run scripts/verify-window.mbtx -- [options]
+    #|
+    #|Options:
+    #|  --smoke          Verify inspector details and settings interactions without mutating state
+    #|  --probe-bridge   Probe __MoonBit__.symnote bootstrap and simplify calls
+    #|  --mobile         Emulate a 390x760 mobile viewport
+    #|  --blocks         Run mutating Markdown/Math block workflow (requires SYMNOTE_BLOCKS_ISOLATED=1 and SYMNOTE_BLOCKS_ROOT)
+    #|  --help, -h       Show this help message
+  println(usage)
+}
+
+///|
+fn main {
+  let args = @env.args()
+  let mut smoke = false
+  let mut probe_bridge = false
+  let mut mobile = false
+  let mut blocks = false
+  for i in 1..<args.length() {
+    match args[i] {
+      "--smoke" => smoke = true
+      "--probe-bridge" => probe_bridge = true
+      "--mobile" => mobile = true
+      "--blocks" => blocks = true
+      "--help" | "-h" => {
+        print_usage()
+        return
+      }
+      _ => ()
+    }
+  }
+
+  let endpoint = match @env.get_env_var("SYMNOTE_CDP_ENDPOINT") {
+    Some(v) => v
+    None =>
+      match @env.get_env_var("SYMGUI_CDP_ENDPOINT") {
+        Some(v) => v
+        None => "http://127.0.0.1:9222"
+      }
+  }
+
+  let blocks_root = @env.get_env_var("SYMNOTE_BLOCKS_ROOT")
+  if blocks {
+    let isolated = @env.get_env_var("SYMNOTE_BLOCKS_ISOLATED") == Some("1")
+    let has_root = match blocks_root {
+      Some(r) => r != ""
+      None => false
+    }
+    if !isolated || !has_root {
+      fail(
+        "--blocks requires SYMNOTE_BLOCKS_ISOLATED=1 and SYMNOTE_BLOCKS_ROOT.",
+      )
+    }
+  }
+
+  let screenshot_path = match @env.get_env_var("SYMNOTE_SCREENSHOT") {
+    Some(v) => v
+    None =>
+      if mobile {
+        "/tmp/symnote-mobile.png"
+      } else {
+        "/tmp/symnote-window.png"
+      }
+  }
+  let block_screenshot_path = match
+    @env.get_env_var("SYMNOTE_BLOCK_SCREENSHOT") {
+    Some(v) => v
+    None => "/tmp/symnote-markdown-block.png"
+  }
+
+  let (list_resp, list_body) = @http.get("\{endpoint}/json/list")
+  if list_resp.code < 200 || list_resp.code >= 300 {
+    fail("Failed to query DevTools targets: HTTP \{list_resp.code}")
+  }
+  let targets = list_body.json()
+  let mut ws_url : String? = None
+  if targets is Array(items) {
+    for item in items {
+      if json_string(item, "type") == Some("page") &&
+        json_string(item, "title") == Some("SymNote") {
+        ws_url = json_string(item, "webSocketDebuggerUrl")
+        break
+      }
+    }
+  }
+  let ws_url = match ws_url {
+    Some(url) => url
+    None => fail("The SymNote DevTools target is not available.")
+  }
+
+  let cdp = CdpClient::connect(ws_url)
+  let _ = cdp.command("Runtime.enable")
+  let _ = cdp.command("Page.enable")
+  let _ = cdp.command("Page.bringToFront")
+  let _ = cdp.command(
+    "Page.setWebLifecycleState",
+    params=Json::object({ "state": Json::string("active") }),
+  )
+  let _ = cdp.command(
+    "Emulation.setFocusEmulationEnabled",
+    params=Json::object({ "enabled": Json::boolean(true) }),
+  )
+  if mobile {
+    let _ = cdp.command(
+      "Emulation.setDeviceMetricsOverride",
+      params=Json::object({
+        "width": Json::number(390.0),
+        "height": Json::number(760.0),
+        "deviceScaleFactor": Json::number(1.0),
+        "mobile": Json::boolean(true),
+        "screenWidth": Json::number(390.0),
+        "screenHeight": Json::number(760.0),
+      }),
+    )
+    let _ = cdp.evaluate(
+      "new Promise((resolve) => setTimeout(() => resolve(true), 250))",
+    )
+  }
+
+  try cdp.wait_for("Boolean(document.querySelector('.app-shell'))") catch {
+    err => {
+      let diagnostics = cdp.evaluate(
+        (
+          #|(() => ({
+          #|  readyState: document.readyState,
+          #|  bodyText: document.body.innerText,
+          #|  bodyHtml: document.body.innerHTML.slice(0, 3000),
+          #|  scripts: [...document.scripts].map((script) => ({ src: script.src, readyState: script.readyState })),
+          #|}))()
+        ),
+      )
+      cdp.close()
+      let detail = Json::object({
+        "diagnostics": diagnostics,
+        "runtimeEvents": Json::array(cdp.runtime_events),
+      }).stringify(indent=2)
+      fail("\{err}\n\{detail}")
+    }
+  } noraise {
+    _ => ()
+  }
+
+  let mut details_verified = false
+  let mut details_available = false
+  let mut settings_verified = false
+  let mut workspace_fingerprint : Json? = None
+  let mut block_workflow_verified = false
+
+  if blocks {
+    let markdown_source = "## Research note\n\nA useful identity is $e^{i\\pi}+1=0$.\n\n    exact_code()\n"
+    let revised_markdown_source = "## Revised note\n\nThe identity $x^2-y^2=(x-y)(x+y)$ is exact.\n"
+    let _ = cdp.evaluate(
+      (
+        #|(() => {
+        #|  globalThis.__symnoteBlockEvents = [];
+        #|  for (const type of ['pointerdown', 'mousedown', 'mouseup', 'click', 'input', 'submit']) {
+        #|    document.addEventListener(type, (event) => {
+        #|      globalThis.__symnoteBlockEvents.push({
+        #|        type,
+        #|        trusted: event.isTrusted,
+        #|        target: event.target?.title || event.target?.className || event.target?.tagName,
+        #|      });
+        #|    }, true);
+        #|  }
+        #|  return true;
+        #|})()
+      ),
+    )
+    let initial_cells = match
+      cdp.evaluate("document.querySelectorAll('.notebook-cell').length") {
+      Number(n, ..) => n.to_int()
+      _ => -1
+    }
+    let block_bootstrap = cdp.evaluate(
+      "globalThis.__MoonBit__.symnote.bootstrap({ active_id: '' })",
+    )
+    let expected_root = @fs.realpath(
+      @path.Path(blocks_root.unwrap()).resolve().to_string(),
+    )
+    let actual_root = match json_string(block_bootstrap, "storage_path") {
+      Some(storage_path) => @fs.realpath(storage_path)
+      None => fail("--blocks bootstrap did not return storage_path.")
+    }
+    if actual_root != expected_root {
+      fail(
+        "--blocks storage mismatch: app=\{actual_root}, expected=\{expected_root}",
+      )
+    }
+    let temp_roots = canonical_temp_roots()
+    let sep_str = @path.sep.to_string()
+    let mut is_in_temp = false
+    for tmp_root in temp_roots {
+      let prefix = if tmp_root.has_suffix(sep_str) {
+        tmp_root
+      } else {
+        tmp_root + sep_str
+      }
+      if expected_root.has_prefix(prefix) {
+        is_in_temp = true
+        break
+      }
+    }
+    if !is_in_temp {
+      fail("--blocks refused non-temporary storage: \{expected_root}")
+    }
+    let marker = @fs.read_text(
+      @path.Path(expected_root)
+      .join(@path.Path(".symnote-verifier-root"))
+      .to_string(),
+    )
+    if marker != "symnote-window-verifier\n" {
+      fail("--blocks verifier marker is missing or invalid.")
+    }
+    let bootstrap_ok = match
+      (
+        json_array(block_bootstrap, "notebooks"),
+        json_get(block_bootstrap, "active_notebook"),
+      ) {
+      (Some(notebooks), Some(active_nb)) =>
+        match
+          (
+            json_array(active_nb, "cells"),
+            json_string(active_nb, "id"),
+            if notebooks.length() > 0 {
+              json_string(notebooks[0], "id")
+            } else {
+              None
+            },
+          ) {
+          (Some(cells), Some(active_id), Some(first_id)) =>
+            initial_cells == 0 &&
+            notebooks.length() == 1 &&
+            cells.length() == 0 &&
+            first_id == active_id
+          _ => false
+        }
+      _ => false
+    }
+    if !bootstrap_ok {
+      fail("--blocks requires an isolated empty SymNote data directory.")
+    }
+
+    let text_mode_selected = is_truthy(
+      cdp.evaluate(
+        "document.querySelector(\".composer-mode-button[title='Text block']\").classList.contains('is-selected')",
+      ),
+    )
+    if !text_mode_selected {
+      cdp.click_selector(".composer-mode-button[title='Text block']")
+    }
+    try
+      cdp.wait_for(
+        "document.querySelector(\".composer-mode-button[title='Text block']\").classList.contains('is-selected')",
+      )
+    catch {
+      err => {
+        let mode_diagnostics = cdp.evaluate(
+          (
+            #|(() => {
+            #|  const button = document.querySelector(".composer-mode-button[title='Text block']");
+            #|  const rect = button.getBoundingClientRect();
+            #|  const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+            #|  return {
+            #|    events: globalThis.__symnoteBlockEvents,
+            #|    button: button.outerHTML,
+            #|    hit: hit?.outerHTML,
+            #|    active: document.activeElement?.outerHTML,
+            #|    hasFocus: document.hasFocus(),
+            #|    visibility: document.visibilityState,
+            #|  };
+            #|})()
+          ),
+        )
+        let detail = Json::object({
+          "modeDiagnostics": mode_diagnostics,
+          "runtimeEvents": Json::array(cdp.runtime_events),
+        }).stringify(indent=2)
+        fail("\{err}\n\{detail}")
+      }
+    } noraise {
+      _ => ()
+    }
+
+    cdp.fill_selector("#expression-input", markdown_source)
+    cdp.wait_for("!document.querySelector('.run-button').disabled")
+    cdp.click_selector(".run-button")
+    try
+      cdp.wait_for(
+        "document.querySelectorAll('.markdown-cell').length === 1",
+        timeout_ms=20000L,
+      )
+    catch {
+      err => {
+        let submit_diagnostics = cdp.evaluate(
+          (
+            #|(() => {
+            #|  const button = document.querySelector('.run-button');
+            #|  const rect = button.getBoundingClientRect();
+            #|  return {
+            #|    events: globalThis.__symnoteBlockEvents,
+            #|    button: button.outerHTML,
+            #|    hit: document.elementFromPoint(
+            #|      rect.left + rect.width / 2,
+            #|      rect.top + rect.height / 2,
+            #|    )?.outerHTML,
+            #|    form: button.form?.outerHTML,
+            #|    active: document.activeElement?.outerHTML,
+            #|    hasFocus: document.hasFocus(),
+            #|    visibility: document.visibilityState,
+            #|  };
+            #|})()
+          ),
+        )
+        let detail = Json::object({
+          "submitDiagnostics": submit_diagnostics,
+          "runtimeEvents": Json::array(cdp.runtime_events),
+        }).stringify(indent=2)
+        fail("\{err}\n\{detail}")
+      }
+    } noraise {
+      _ => ()
+    }
+
+    cdp.wait_for(
+      "document.querySelector('.markdown-output h2')?.textContent === 'Research note'",
+    )
+    cdp.wait_for(
+      "document.querySelector('.markdown-output pre code')?.textContent === 'exact_code()\\n'",
+    )
+    cdp.wait_for(
+      "document.querySelector('.markdown-output')?.dataset.markdown === \{json_str_literal(markdown_source)}",
+    )
+    cdp.wait_for(
+      "document.querySelectorAll('.markdown-output .katex').length > 0",
+    )
+    cdp.wait_for(
+      "document.querySelector('.status-right').textContent.includes('Saved')",
+      timeout_ms=20000L,
+    )
+
+    cdp.fill_selector("#expression-input", "A neighboring paragraph.\n")
+    cdp.wait_for("!document.querySelector('.run-button').disabled")
+    cdp.click_selector(".run-button")
+    cdp.wait_for(
+      "document.querySelectorAll('.markdown-cell').length === 2",
+      timeout_ms=20000L,
+    )
+    cdp.wait_for(
+      "document.querySelector('.status-right').textContent.includes('Saved')",
+      timeout_ms=20000L,
+    )
+    let persisted_markdown = cdp.read_persisted_active_notebook()
+    let persisted_markdown_ok = match json_array(persisted_markdown, "cells") {
+      Some(cells) =>
+        cells.length() == 2 &&
+        json_string(cells[0], "source") == Some(markdown_source) &&
+        json_string(cells[1], "source") == Some("A neighboring paragraph.\n")
+      None => false
+    }
+    if !persisted_markdown_ok {
+      fail("Persisted Markdown blocks did not match the edited notebook.")
+    }
+
+    cdp.click_cell_menu_item("Edit", menu_index=0)
+    cdp.wait_for("Boolean(document.querySelector('.block-editor-input'))")
+    cdp.fill_selector(".block-editor-input", revised_markdown_source)
+    cdp.wait_for(
+      "!document.querySelector('.block-editor .emphasized-icon').disabled",
+    )
+
+    cdp.click_cell_menu_item("Edit")
+    cdp.wait_for(
+      "document.querySelector('.error-notification')?.textContent.includes('Save or cancel')",
+    )
+    cdp.wait_for(
+      "document.querySelector('.block-editor-input')?.value === \{json_str_literal(revised_markdown_source)}",
+    )
+    cdp.click_selector(".block-editor .emphasized-icon")
+    cdp.wait_for(
+      "document.querySelector('.markdown-output h2')?.textContent === 'Revised note'",
+      timeout_ms=20000L,
+    )
+    cdp.wait_for(
+      "document.querySelector('.markdown-output')?.dataset.markdown === \{json_str_literal(revised_markdown_source)}",
+    )
+    cdp.wait_for("!document.querySelector('.block-editor-input')")
+    cdp.wait_for(
+      "document.querySelector('.status-right').textContent.includes('Saved')",
+      timeout_ms=20000L,
+    )
+
+    let block_screenshot = cdp.command(
+      "Page.captureScreenshot",
+      params=Json::object({
+        "format": Json::string("png"),
+        "captureBeyondViewport": Json::boolean(false),
+      }),
+    )
+    match json_string(block_screenshot, "data") {
+      Some(data) =>
+        @fs.write_binary(
+          block_screenshot_path,
+          @base64.decode(data),
+          create_mode=CreateOrTruncate,
+        )
+      None => fail("Page.captureScreenshot did not return image data.")
+    }
+
+    cdp.click_cell_menu_item("Delete", menu_index=0)
+    cdp.wait_for("Boolean(document.querySelector('.confirm-dialog'))")
+    cdp.click_selector(".confirm-dialog .danger-button")
+    cdp.wait_for(
+      "document.querySelectorAll('.notebook-cell').length === 1",
+      timeout_ms=20000L,
+    )
+    cdp.wait_for(
+      "document.querySelector('.status-right').textContent.includes('Saved')",
+      timeout_ms=20000L,
+    )
+
+    cdp.click_cell_menu_item("Delete", menu_index=0)
+    cdp.wait_for("Boolean(document.querySelector('.confirm-dialog'))")
+    cdp.click_selector(".confirm-dialog .danger-button")
+    cdp.wait_for(
+      "document.querySelectorAll('.notebook-cell').length === 0",
+      timeout_ms=20000L,
+    )
+    cdp.wait_for(
+      "document.querySelector('.status-right').textContent.includes('Saved')",
+      timeout_ms=20000L,
+    )
+    let persisted_after_markdown_delete = cdp.read_persisted_active_notebook()
+    match json_array(persisted_after_markdown_delete, "cells") {
+      Some(cells) if cells.length() == 0 => ()
+      _ => fail("Deleted Markdown blocks remained in persisted storage.")
+    }
+
+    cdp.click_selector(".composer-mode-button[title='Math block']")
+    cdp.wait_for(
+      "document.querySelector(\".composer-mode-button[title='Math block']\").classList.contains('is-selected')",
+    )
+    cdp.fill_selector("#expression-input", "x + x")
+    cdp.wait_for("!document.querySelector('.run-button').disabled")
+    cdp.click_selector(".run-button")
+    cdp.wait_for(
+      "document.querySelectorAll('.math-cell').length === 1",
+      timeout_ms=20000L,
+    )
+    cdp.wait_for(
+      "document.querySelectorAll('.math-cell .latex-output .katex').length > 0",
+      timeout_ms=20000L,
+    )
+    let initial_math_latex = cdp.evaluate(
+      "document.querySelector('.math-cell .latex-output').dataset.latex",
+    )
+
+    cdp.click_cell_menu_item("Edit")
+    cdp.wait_for("Boolean(document.querySelector('.block-editor-input'))")
+    cdp.fill_selector(".block-editor-input", "x + x + x")
+    cdp.wait_for(
+      "!document.querySelector('.block-editor .emphasized-icon').disabled",
+    )
+    cdp.click_selector(".block-editor .emphasized-icon")
+    cdp.wait_for(
+      "document.querySelector('.math-source')?.textContent === 'x + x + x'",
+      timeout_ms=20000L,
+    )
+    cdp.wait_for(
+      "document.querySelector('.math-cell .latex-output')?.dataset.latex !== \{initial_math_latex.stringify()}",
+      timeout_ms=20000L,
+    )
+    cdp.wait_for(
+      "document.querySelectorAll('.math-cell .latex-output .katex').length > 0",
+      timeout_ms=20000L,
+    )
+    cdp.wait_for(
+      "document.querySelector('.status-right').textContent.includes('Saved')",
+      timeout_ms=20000L,
+    )
+    let persisted_math = cdp.read_persisted_active_notebook()
+    let persisted_math_ok = match json_array(persisted_math, "cells") {
+      Some(cells) =>
+        cells.length() == 1 &&
+        json_string(cells[0], "source") == Some("x + x + x")
+      None => false
+    }
+    if !persisted_math_ok {
+      fail("Edited Math block was not persisted in place.")
+    }
+
+    cdp.click_cell_menu_item("Delete")
+    cdp.wait_for("Boolean(document.querySelector('.confirm-dialog'))")
+    cdp.click_selector(".confirm-dialog .danger-button")
+    cdp.wait_for(
+      "document.querySelectorAll('.notebook-cell').length === 0",
+      timeout_ms=20000L,
+    )
+    cdp.wait_for(
+      "document.querySelector('.status-right').textContent.includes('Saved')",
+      timeout_ms=20000L,
+    )
+    let persisted_after_math_delete = cdp.read_persisted_active_notebook()
+    match json_array(persisted_after_math_delete, "cells") {
+      Some(cells) if cells.length() == 0 => ()
+      _ => fail("Deleted Math block remained in persisted storage.")
+    }
+    block_workflow_verified = true
+  }
+
+  if smoke {
+    let _ = cdp.evaluate(
+      (
+        #|(() => {
+        #|  globalThis.__symnoteVerificationEvents = [];
+        #|  if (!globalThis.__symnoteVerificationListening) {
+        #|    document.addEventListener('click', (event) => {
+        #|      globalThis.__symnoteVerificationEvents.push({
+        #|        target: event.target?.textContent?.trim() ?? event.target?.tagName,
+        #|        className: event.target?.className ?? '',
+        #|        path: event.composedPath().slice(0, 5).map((node) => node?.className || node?.tagName),
+        #|      });
+        #|    }, true);
+        #|    globalThis.__symnoteVerificationListening = true;
+        #|  }
+        #|  return true;
+        #|})()
+      ),
+    )
+    if is_truthy(cdp.evaluate("Boolean(document.querySelector('.inspector'))")) {
+      cdp.click_selector(".inspector .icon-button")
+      cdp.wait_for("!document.querySelector('.inspector')")
+    }
+    if is_truthy(
+        cdp.evaluate("Boolean(document.querySelector('.settings-window'))"),
+      ) {
+      let _ = cdp.evaluate(
+        (
+          #|(() => {
+          #|  const button = [...document.querySelectorAll('.settings-close, .settings-close-mobile')]
+          #|    .find((node) => getComputedStyle(node).display !== 'none');
+          #|  button?.click();
+          #|  return true;
+          #|})()
+        ),
+      )
+      cdp.wait_for("!document.querySelector('.settings-window')")
+    }
+    workspace_fingerprint = Some(
+      cdp.evaluate(
+        (
+          #|(() => ({
+          #|  title: document.querySelector('.notebook-title-input')?.value ?? null,
+          #|  notebooks: document.querySelectorAll('.notebook-row').length,
+          #|  cells: document.querySelectorAll('.notebook-cell').length,
+          #|}))()
+        ),
+      ),
+    )
+    let cell_count = match
+      cdp.evaluate("document.querySelectorAll('.notebook-cell').length") {
+      Number(n, ..) => n.to_int()
+      _ => 0
+    }
+    if cell_count > 0 {
+      let math_cell_count = match
+        cdp.evaluate("document.querySelectorAll('.math-cell').length") {
+        Number(n, ..) => n.to_int()
+        _ => 0
+      }
+      if math_cell_count > 0 {
+        cdp.wait_for(
+          "document.querySelectorAll('.math-cell .latex-output .katex').length >= \{math_cell_count}",
+        )
+      }
+      details_available = is_truthy(
+        cdp.evaluate(
+          (
+            #|(() => {
+            #|  const menus = [...document.querySelectorAll('.cell-menu')];
+            #|  const menu = [...menus].reverse().find((candidate) =>
+            #|    [...candidate.querySelectorAll('button')]
+            #|      .some((node) => node.textContent.trim() === 'Details')
+            #|  ) ?? menus[menus.length - 1];
+            #|  menu.open = true;
+            #|  const button = [...menu.querySelectorAll('button')]
+            #|    .find((node) => node.textContent.trim() === 'Details');
+            #|  button?.click();
+            #|  return Boolean(button);
+            #|})()
+          ),
+        ),
+      )
+      if details_available {
+        try
+          cdp.wait_for("Boolean(document.querySelector('.inspector'))")
+        catch {
+          err => {
+            let details_diagnostics = cdp.evaluate(
+              (
+                #|(() => ({
+                #|  events: globalThis.__symnoteVerificationEvents,
+                #|  openMenus: document.querySelectorAll('.cell-menu[open]').length,
+                #|  menuCount: document.querySelectorAll('.cell-menu').length,
+                #|  detailsButtons: [...document.querySelectorAll('.cell-menu button')].map((button) => ({
+                #|    text: button.textContent.trim(),
+                #|    rect: button.getBoundingClientRect().toJSON(),
+                #|  })),
+                #|  inspector: document.querySelector('.inspector')?.outerHTML ?? null,
+                #|  errors: [...document.querySelectorAll('.error-notification')].map((node) => node.textContent.trim()),
+                #|}))()
+              ),
+            )
+            let detail = Json::object({
+              "detailsDiagnostics": details_diagnostics,
+              "runtimeEvents": Json::array(cdp.runtime_events),
+            }).stringify(indent=2)
+            fail("\{err}\n\{detail}")
+          }
+        } noraise {
+          _ => ()
+        }
+        cdp.wait_for(
+          "document.querySelectorAll('.cell-menu[open]').length === 0",
+        )
+        details_verified = true
+        cdp.click_selector(".inspector .icon-button")
+        cdp.wait_for("!document.querySelector('.inspector')")
+      } else {
+        let _ = cdp.evaluate(
+          (
+            #|(() => {
+            #|  document.querySelectorAll('.cell-menu[open]').forEach((menu) => {
+            #|    menu.open = false;
+            #|  });
+            #|  return true;
+            #|})()
+          ),
+        )
+        cdp.wait_for(
+          "document.querySelectorAll('.cell-menu[open]').length === 0",
+        )
+      }
+    }
+    let _ = cdp.evaluate(
+      "document.querySelector(\".topbar [title='Settings']\").click(); true",
+    )
+    cdp.wait_for(
+      "document.querySelectorAll('.settings-nav-button').length === 4",
+    )
+    settings_verified = true
+    let _ = cdp.evaluate(
+      (
+        #|(() => {
+        #|  const button = [...document.querySelectorAll('.settings-close, .settings-close-mobile')]
+        #|    .find((node) => getComputedStyle(node).display !== 'none');
+        #|  button?.click();
+        #|  return Boolean(button);
+        #|})()
+      ),
+    )
+    cdp.wait_for("!document.querySelector('.settings-window')")
+  }
+
+  if mobile &&
+    is_truthy(cdp.evaluate("Boolean(document.querySelector('.inspector'))")) {
+    cdp.click_selector(".inspector .icon-button")
+    cdp.wait_for("!document.querySelector('.inspector')")
+  }
+  if mobile &&
+    is_truthy(
+      cdp.evaluate(
+        "document.querySelector('.sidebar')?.classList.contains('is-open')",
+      ),
+    ) {
+    let _ = cdp.evaluate(
+      "document.querySelector('.mobile-sidebar-button').click(); true",
+    )
+    cdp.wait_for(
+      "!document.querySelector('.sidebar').classList.contains('is-open')",
+    )
+  }
+  if mobile {
+    let _ = cdp.evaluate(
+      "new Promise((resolve) => setTimeout(() => resolve(true), 220))",
+    )
+  }
+
+  let bridge_probe = if probe_bridge {
+    cdp.evaluate(
+      (
+        #|(async () => {
+        #|  try {
+        #|    const started = performance.now();
+        #|    const value = await globalThis.__MoonBit__.symnote.bootstrap({ active_id: '' });
+        #|    const bootstrapMs = performance.now() - started;
+        #|    const simplifyStarted = performance.now();
+        #|    const simplify = await globalThis.__MoonBit__.symnote.simplify({
+        #|      source: 'x + x',
+        #|      parser: {
+        #|        relaxed: true,
+        #|        implicit_multiplication: true,
+        #|        caret_as_power: true,
+        #|      },
+        #|    });
+        #|    const simplifyMs = performance.now() - simplifyStarted;
+        #|    return {
+        #|      ok: true,
+        #|      value,
+        #|      simplify,
+        #|      bootstrapMs,
+        #|      simplifyMs,
+        #|      json: JSON.stringify(value),
+        #|    };
+        #|  } catch (error) {
+        #|    return {
+        #|      ok: false,
+        #|      name: error?.name,
+        #|      message: error?.message,
+        #|      value: String(error),
+        #|      json: (() => { try { return JSON.stringify(error); } catch { return null; } })(),
+        #|    };
+        #|  }
+        #|})()
+      ),
+    )
+  } else {
+    Json::null()
+  }
+
+  let summary = cdp.evaluate(
+    (
+      #|(() => ({
+      #|  title: document.title,
+      #|  notebookTitle: document.querySelector('.notebook-title-input')?.value ?? null,
+      #|  notebookCount: document.querySelectorAll('.notebook-row').length,
+      #|  cellCount: document.querySelectorAll('.notebook-cell').length,
+      #|  katexLoaded: typeof globalThis.katex === 'object',
+      #|  latexRendered: document.querySelectorAll('.latex-output .katex').length,
+      #|  inspectorOpen: Boolean(document.querySelector('.inspector')),
+      #|  settingsTabs: document.querySelectorAll('.settings-nav-button').length,
+      #|  newNotebookDisabled: document.querySelector('.new-notebook')?.disabled ?? null,
+      #|  runDisabled: document.querySelector('.run-button')?.disabled ?? null,
+      #|  draftValue: document.querySelector('#expression-input')?.value ?? null,
+      #|  saveState: document.querySelector('.status-right')?.textContent.trim() ?? null,
+      #|  bridge: {
+      #|    rootKeys: Object.keys(globalThis.__MoonBit__ ?? {}),
+      #|    coreKeys: Object.keys(globalThis.__MoonBit__?.core ?? {}),
+      #|    symnoteKeys: Object.keys(globalThis.__MoonBit__?.symnote ?? {}),
+      #|  },
+      #|  errors: [...document.querySelectorAll('.error-notification')].map((node) => node.textContent.trim()),
+      #|  viewport: { width: innerWidth, height: innerHeight },
+      #|  horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+      #|  topbarOverflow: (() => {
+      #|    const node = document.querySelector('.topbar');
+      #|    return node ? node.scrollWidth > node.clientWidth + 1 : null;
+      #|  })(),
+      #|  mobileSidebarVisible: (() => {
+      #|    const node = document.querySelector('.mobile-sidebar-button');
+      #|    return node ? getComputedStyle(node).display !== 'none' : false;
+      #|  })(),
+      #|  sidebarGeometry: (() => {
+      #|    const node = document.querySelector('.sidebar');
+      #|    if (!node) return null;
+      #|    const rect = node.getBoundingClientRect();
+      #|    return {
+      #|      className: node.className,
+      #|      transform: getComputedStyle(node).transform,
+      #|      left: rect.left,
+      #|      right: rect.right,
+      #|      width: rect.width,
+      #|    };
+      #|  })(),
+      #|  openCellMenus: document.querySelectorAll('.cell-menu[open]').length,
+      #|  notificationOverlapsRun: (() => {
+      #|    const notification = document.querySelector('.notification');
+      #|    const run = document.querySelector('.run-button');
+      #|    if (!notification || !run) return false;
+      #|    const a = notification.getBoundingClientRect();
+      #|    const b = run.getBoundingClientRect();
+      #|    return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+      #|  })(),
+      #|  iconCount: document.querySelectorAll('.ui-icon[data-icon]').length,
+      #|  missingIcons: [...document.querySelectorAll('.ui-icon[data-icon]')]
+      #|    .filter((node) => getComputedStyle(node).webkitMaskImage === 'none')
+      #|    .map((node) => node.dataset.icon),
+      #|  composerDock: (() => {
+      #|    const dock = document.querySelector('.composer-dock');
+      #|    const main = document.querySelector('.notebook-main');
+      #|    const scroll = document.querySelector('.notebook-scroll');
+      #|    if (!dock || !main || !scroll) return null;
+      #|    const initialTop = dock.getBoundingClientRect().top;
+      #|    const previousScrollTop = scroll.scrollTop;
+      #|    scroll.scrollTop = scroll.scrollHeight;
+      #|    const scrolledTop = dock.getBoundingClientRect().top;
+      #|    scroll.scrollTop = previousScrollTop;
+      #|    return {
+      #|      outsideScroll: !scroll.contains(dock),
+      #|      bottomGap: Math.abs(main.getBoundingClientRect().bottom - dock.getBoundingClientRect().bottom),
+      #|      stableOnScroll: Math.abs(initialTop - scrolledTop) < 1,
+      #|      height: dock.getBoundingClientRect().height,
+      #|      shellBorderLeft: getComputedStyle(document.querySelector('.composer-shell')).borderLeftWidth,
+      #|      shellBorderRight: getComputedStyle(document.querySelector('.composer-shell')).borderRightWidth,
+      #|    };
+      #|  })(),
+      #|  notebookContract: {
+      #|    numberedLabels: document.querySelectorAll('.cell-label').length,
+      #|    composerModes: document.querySelectorAll('.composer-mode-button').length,
+      #|    cellActions: [...document.querySelectorAll('.cell-menu button')]
+      #|      .map((button) => button.textContent.trim()),
+      #|    markdownRenderer: typeof globalThis.SymNoteMarkdown?.render === 'function',
+      #|    modeButtons: [...document.querySelectorAll('.composer-mode-button')]
+      #|      .map((button) => ({
+      #|        title: button.title,
+      #|        className: button.className,
+      #|        type: button.type,
+      #|        rect: button.getBoundingClientRect().toJSON(),
+      #|      })),
+      #|  },
+      #|  clippedControls: [
+      #|    '.mobile-sidebar-button',
+      #|    ".topbar [title='Settings']",
+      #|    '.expression-editor',
+      #|    '.run-button',
+      #|  ].flatMap((selector) => {
+      #|    const node = document.querySelector(selector);
+      #|    if (!node || getComputedStyle(node).display === 'none') return [];
+      #|    const rect = node.getBoundingClientRect();
+      #|    const clipped = rect.left < -1 || rect.right > innerWidth + 1 ||
+      #|      rect.top < -1 || rect.bottom > innerHeight + 1;
+      #|    return clipped ? [{ selector, rect: rect.toJSON() }] : [];
+      #|  }),
+      #|}))()
+    ),
+  )
+
+  let summary_map : Map[String, Json] = match summary {
+    Object(map) => map
+    _ => fail("Summary evaluation did not return an object.")
+  }
+  let workspace_unchanged = match workspace_fingerprint {
+    None => true
+    Some(fp) =>
+      json_get(fp, "title") == summary_map.get("notebookTitle") &&
+      json_get(fp, "notebooks") == summary_map.get("notebookCount") &&
+      json_get(fp, "cells") == summary_map.get("cellCount")
+  }
+  summary_map["bridgeProbe"] = bridge_probe
+  summary_map["detailsAvailable"] = Json::boolean(details_available)
+  summary_map["detailsVerified"] = Json::boolean(details_verified)
+  summary_map["settingsVerified"] = Json::boolean(settings_verified)
+  summary_map["workspaceUnchanged"] = Json::boolean(workspace_unchanged)
+  summary_map["blockWorkflowVerified"] = Json::boolean(block_workflow_verified)
+  summary_map["blockScreenshotPath"] = if blocks {
+    Json::string(block_screenshot_path)
+  } else {
+    Json::null()
+  }
+
+  let screenshot = cdp.command(
+    "Page.captureScreenshot",
+    params=Json::object({
+      "format": Json::string("png"),
+      "captureBeyondViewport": Json::boolean(false),
+    }),
+  )
+  match json_string(screenshot, "data") {
+    Some(data) =>
+      @fs.write_binary(
+        screenshot_path,
+        @base64.decode(data),
+        create_mode=CreateOrTruncate,
+      )
+    None => fail("Page.captureScreenshot did not return image data.")
+  }
+  if mobile {
+    let _ = cdp.command("Emulation.clearDeviceMetricsOverride")
+  }
+  cdp.close()
+
+  let summary_json = Json::object(summary_map)
+  let katex_loaded = json_bool(summary_json, "katexLoaded").unwrap_or(false)
+  let errors_len = match json_array(summary_json, "errors") {
+    Some(arr) => arr.length()
+    None => 0
+  }
+  let horizontal_overflow = json_bool(summary_json, "horizontalOverflow").unwrap_or(
+    false,
+  )
+  let topbar_overflow = json_bool(summary_json, "topbarOverflow").unwrap_or(
+    false,
+  )
+  let missing_icons_len = match json_array(summary_json, "missingIcons") {
+    Some(arr) => arr.length()
+    None => 0
+  }
+  let notification_overlaps_run = json_bool(
+    summary_json, "notificationOverlapsRun",
+  ).unwrap_or(false)
+  let composer_dock = json_get(summary_json, "composerDock").unwrap_or(
+    Json::null(),
+  )
+  let dock_outside_scroll = json_bool(composer_dock, "outsideScroll").unwrap_or(
+    false,
+  )
+  let dock_stable_on_scroll = json_bool(composer_dock, "stableOnScroll").unwrap_or(
+    false,
+  )
+  let dock_bottom_gap = json_number(composer_dock, "bottomGap").unwrap_or(0.0)
+  let dock_border_left = json_string(composer_dock, "shellBorderLeft")
+  let dock_border_right = json_string(composer_dock, "shellBorderRight")
+
+  let notebook_contract = json_get(summary_json, "notebookContract").unwrap_or(
+    Json::null(),
+  )
+  let numbered_labels = json_number(notebook_contract, "numberedLabels").unwrap_or(
+    0.0,
+  )
+  let composer_modes = json_number(notebook_contract, "composerModes").unwrap_or(
+    0.0,
+  )
+  let markdown_renderer = json_bool(notebook_contract, "markdownRenderer").unwrap_or(
+    false,
+  )
+  let cell_actions = json_array(notebook_contract, "cellActions").unwrap_or([])
+  let cell_count = json_number(summary_json, "cellCount").unwrap_or(0.0)
+  let clipped_controls_len = match json_array(summary_json, "clippedControls") {
+    Some(arr) => arr.length()
+    None => 0
+  }
+  let mobile_sidebar_visible = json_bool(summary_json, "mobileSidebarVisible").unwrap_or(
+    false,
+  )
+  let sidebar_right = match json_get(summary_json, "sidebarGeometry") {
+    Some(geom) => json_number(geom, "right")
+    None => None
+  }
+  let sidebar_right_overflow = match sidebar_right {
+    Some(r) => r > 1.0
+    None => false
+  }
+  let open_cell_menus = json_number(summary_json, "openCellMenus").unwrap_or(
+    0.0,
+  )
+
+  let failed = !katex_loaded ||
+    errors_len > 0 ||
+    horizontal_overflow ||
+    topbar_overflow ||
+    missing_icons_len > 0 ||
+    notification_overlaps_run ||
+    !dock_outside_scroll ||
+    !dock_stable_on_scroll ||
+    dock_bottom_gap > 1.0 ||
+    dock_border_left != Some("0px") ||
+    dock_border_right != Some("0px") ||
+    numbered_labels > 0.0 ||
+    composer_modes != 2.0 ||
+    !markdown_renderer ||
+    (cell_count > 0.0 && !array_contains_string(cell_actions, "Edit")) ||
+    (cell_count > 0.0 && !array_contains_string(cell_actions, "Delete")) ||
+    clipped_controls_len > 0 ||
+    (smoke && details_available && !details_verified) ||
+    (smoke && !settings_verified) ||
+    (smoke && !workspace_unchanged) ||
+    (blocks && !block_workflow_verified) ||
+    (mobile && !mobile_sidebar_visible) ||
+    (mobile && sidebar_right_overflow) ||
+    (smoke && open_cell_menus > 0.0)
+
+  if failed {
+    fail("SymNote verification failed: \{summary_json.stringify()}")
+  }
+
+  summary_map["screenshotPath"] = Json::string(screenshot_path)
+  println(Json::object(summary_map).stringify(indent=2))
+}
