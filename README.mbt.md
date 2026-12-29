@@ -40,7 +40,7 @@ Markdown-it, KaTeX, the selected Lucide icons, and the generated MoonBit
 JavaScript are assembled into `app/bundle.html`. The bundle is self-contained
 because Proton's native asset proxy currently serves only the entry asset
 reliably. Third-party files are not vendored: `npm install` provides them and
-`npm run build` writes the ignored `app/generated/` and `app/bundle.html`
+`moon run scripts/build-frontend.mbtx` writes the ignored `app/generated/` and `app/bundle.html`
 artifacts locally.
 
 ## Setup
@@ -57,7 +57,7 @@ Install the frontend dependency and build the native bundle:
 ```bash
 cd symnote
 npm install
-PATH=$HOME/miniconda3/bin:$PATH npm run build
+PATH=$HOME/miniconda3/bin:$PATH moon run scripts/build-frontend.mbtx
 ```
 
 ## Run
@@ -100,9 +100,9 @@ LIBRARY_PATH=$HOME/miniconda3/lib \
 DYLD_LIBRARY_PATH=$HOME/miniconda3/lib \
 moon test . domain storage --target native --warn-list -20
 
-PATH=$HOME/miniconda3/bin:$PATH npm run verify:window
-PATH=$HOME/miniconda3/bin:$PATH npm run verify:window -- --smoke
-PATH=$HOME/miniconda3/bin:$PATH npm run verify:window -- --mobile
+moon run scripts/verify-window.mbtx
+moon run scripts/verify-window.mbtx -- --smoke
+moon run scripts/verify-window.mbtx -- --mobile
 ```
 
 The window verifier connects to Proton's local DevTools endpoint and checks the
@@ -124,8 +124,7 @@ moon run cmd/main --target native &
 
 SYMNOTE_BLOCKS_ISOLATED=1 \
 SYMNOTE_BLOCKS_ROOT="$QA_ROOT" \
-PATH=$HOME/miniconda3/bin:$PATH \
-npm run verify:window -- --blocks
+moon run scripts/verify-window.mbtx -- --blocks
 ```
 
 The verifier canonicalizes both paths, requires the exact marker above, and

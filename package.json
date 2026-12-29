@@ -3,9 +3,9 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
-    "build": "node scripts/build-frontend.mjs",
+    "build": "moon run scripts/build-frontend.mbtx --",
     "test:markdown": "node --test scripts/markdown-renderer.test.mjs",
-    "verify:window": "node scripts/verify-window.mjs"
+    "verify:window": "moon run scripts/verify-window.mbtx --"
   },
   "dependencies": {
     "@traptitech/markdown-it-katex": "3.6.0",
